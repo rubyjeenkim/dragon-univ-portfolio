@@ -37,7 +37,8 @@
 | 인원 | 2명 |
 | 나의 역할 | **프론트엔드 개발**, UI/UX 기획, DB/API, Docker, CI/CD, 모니터링 |
 | 배포 환경 | Ubuntu VM, k3s, Traefik Ingress |
-| 원본 저장소 | [jhnet00/DragonUniv](https://github.com/jhnet00/DragonUniv) |
+| 소스 코드 | [rubyjeenkim/DragonUniv — develop](https://github.com/rubyjeenkim/DragonUniv/tree/develop) |
+| 팀 원본 | [jhnet00/DragonUniv](https://github.com/jhnet00/DragonUniv) |
 
 ## 🙋‍♀️ 담당 업무
 
@@ -237,11 +238,26 @@ develop push
 - CD는 배포와 완료 확인 담당
 - 실패 지점이 분리되어 재실행 범위와 원인 확인이 쉬움
 
-## 🧪 간이 부하 테스트
+## 🧪 부하 테스트
 
-> k3s 최대 성능 측정이 아닌, **Docker 로컬 재현 환경의 API·DB 기본 안정성 테스트**입니다.
+### 1. k3s 로드밸런싱 검증
 
-`GET /api/health`는 요청마다 MariaDB에 `SELECT 1`을 실행합니다. 동시 요청을 단계적으로 높여 HTTP 응답과 DB 연결을 함께 확인했습니다.
+Frontend와 Backend를 각각 1개에서 3개 Pod로 확장한 뒤 Traefik Ingress를 통해 요청 분산을 확인했습니다.
+
+| 요청 | 동시 요청 | 성공 | 평균 응답 | Pod별 처리량 |
+|---:|---:|---:|---:|---:|
+| 100 | 10 | 100% | 5ms | `34 / 33 / 33` |
+
+- Frontend·Backend Pod 3개 모두 `Running`
+- 요청 실패 `0건`
+- Traefik이 세 Frontend Pod에 요청을 균등 분산
+- 테스트 후 replica를 1개로 원복
+
+📎 [k3s 로드밸런싱 테스트 기록](https://github.com/rubyjeenkim/DragonUniv/blob/develop/docs/archive/6월/2026-06-17_로드밸런싱-부하테스트.md)
+
+### 2. Docker 로컬 API·DB 안정성 확인
+
+`GET /api/health`는 요청마다 MariaDB에 `SELECT 1`을 실행합니다. k3s 분산 테스트와 별도로 동시 요청을 높이며 Backend와 DB 연결의 기본 안정성을 확인했습니다.
 
 | 총 요청 | 동시 요청 | 성공 | 실패 | 평균 응답 | 최대 응답 | 전체 시간 |
 |---:|---:|---:|---:|---:|---:|---:|
@@ -256,7 +272,7 @@ develop push
 - Backend container 재시작 `0회`
 - 마지막 단계 근사 처리량 약 `601 req/s`
 
-정확한 운영 성능을 주장하기보다 로컬 기본 안정성을 확인한 결과로 한정했습니다. 다음 단계는 k3s에서 같은 테스트를 재실행하고 Grafana 지표와 p95/p99를 함께 기록하는 것입니다.
+이 결과는 로컬 환경의 기본 안정성 확인으로 한정했습니다. 다음 단계는 k6 또는 Locust로 쓰기 요청과 p95/p99를 측정하고 Grafana 지표를 함께 기록하는 것입니다.
 
 📎 [실행 환경·재현 명령·단계별 원본 결과 보기](docs/evidence/load-test-2026-07-01.md)
 
@@ -274,89 +290,44 @@ develop push
 
 ## 💡 프로젝트를 통해 배운 점
 
-### 1. `내 컴퓨터에서 된다`는 배포 완료가 아니었다
+### 1. 빌드 성공과 배포 성공은 달랐다
 
-처음에는 Apple Silicon Mac에서 평소처럼 이미지를 빌드해 Docker Hub에 올렸습니다. 제 환경에서는 문제가 없었지만 팀원의 `amd64` VM에서는 `exec format error`가 발생했습니다. 원인을 확인한 뒤 `linux/amd64`로 다시 빌드했는데, 이번에는 제 `arm64` VM에서 `no matching manifest for linux/arm64/v8`가 발생했습니다.
+- **실패:** Apple Silicon에서 만든 `arm64` 이미지가 팀원의 `amd64` VM에서 `exec format error` 발생
+- **깨달음:** Dockerfile뿐 아니라 빌드·실행 환경과 manifest 아키텍처까지 확인해야 함
+- **이후:** `uname -m`, `docker inspect`, multi-architecture build를 배포 전 점검 항목으로 사용
 
-한쪽 환경만 보고 문제를 해결했다고 생각한 것이 가장 큰 실수였습니다. 그 뒤부터는 아래 세 가지를 배포 전 확인 항목으로 두었습니다.
+### 2. Pod가 `Running`이어도 서비스는 실패할 수 있었다
 
-- `uname -m`으로 실행 환경 확인
-- `docker inspect`로 이미지 아키텍처 확인
-- 여러 환경에서 사용할 이미지는 buildx로 multi-architecture manifest 생성
+- **실패:** nginx용 Ingress 설정을 Traefik에 적용해 `/api` 요청이 Backend 대신 HTML을 반환
+- **깨달음:** Pod 상태는 요청 경로의 정상 동작을 보장하지 않음
+- **이후:** Container → Service/Endpoint → Ingress → 실제 응답 순서로 확인
 
-Dockerfile이 같다고 같은 컨테이너가 만들어지는 것은 아니었습니다. **빌드한 환경, 실행할 환경, 레지스트리에 올라간 manifest까지 함께 봐야 배포 조건이 완성된다**는 점을 확실히 배웠습니다.
+### 3. CI/CD의 핵심은 실행 조건이었다
 
-### 2. Kubernetes 문제처럼 보여도 실제 원인은 라우팅 규칙일 수 있었다
+- **실패:** NAT 통신, 유동 IP, TLS SAN, Jenkins 컨테이너 권한 문제로 배포 자동화 중단
+- **깨달음:** pipeline 명령보다 네트워크·권한·인증서·실행 위치가 먼저 준비돼야 함
+- **이후:** “어디서, 어떤 사용자와 권한으로, 어느 경로를 통해 실행되는가”부터 점검
 
-k3s에 Pod를 올리고 모두 `Running`인 것을 확인했을 때는 배포가 끝났다고 생각했습니다. 하지만 `/api/courses` 요청에 JSON 대신 프론트엔드 HTML이 반환됐습니다.
+### 4. 모니터링 화면이 열린다고 지표를 신뢰할 수는 없었다
 
-처음에는 Backend나 Service 연결을 의심했지만 원인은 Ingress였습니다. manifest에는 `ingressClassName: nginx`와 nginx 전용 `rewrite-target` annotation이 들어 있었고, 실제 k3s 기본 컨트롤러는 Traefik이었습니다. `ingressClassName`을 Traefik으로 바꾸고 경로를 `Prefix` 기준으로 단순화한 뒤에야 `/api`가 Backend로 전달됐습니다.
+- **실패:** PromQL 입력 오해와 Grafana 변수 불일치로 parse error와 `No data` 발생
+- **깨달음:** 수집 실패와 시각화 실패를 분리해야 원인을 빨리 찾을 수 있음
+- **이후:** node-exporter → Prometheus Target → PromQL → Grafana 변수 순서로 검증
 
-이 경험 이후에는 Pod 상태만 보지 않고 아래 순서로 요청 경로를 확인하게 됐습니다.
+### 5. 운영 화면도 사용자의 다음 행동을 알려줘야 했다
 
-1. 컨테이너 내부 애플리케이션 응답
-2. Service와 Endpoint 연결
-3. Ingress Controller 종류와 규칙
-4. 브라우저에서 받은 실제 응답 본문
+- **실패:** Grafana iframe과 raw PromQL을 그대로 노출해 화면이 불안정하고 읽기 어려웠음
+- **개선:** 필요한 지표만 API로 가져와 `정상 / 주의 / 위험` 카드로 재구성
+- **깨달음:** 데이터가 많기보다 Root Disk 94.5%, Target DOWN처럼 먼저 볼 항목이 명확해야 함
 
-`Running`은 프로세스가 실행 중이라는 뜻일 뿐, 사용자의 요청이 올바른 곳에 도착한다는 뜻은 아니었습니다.
+### 6. 테스트 목적과 측정 범위를 구분했다
 
-### 3. 자동화는 명령어를 이어 붙이는 일보다 실행 조건을 맞추는 일이었다
+- k3s 테스트는 3개 Pod의 요청 분산 검증, 로컬 Docker 테스트는 API·DB 기본 안정성 확인으로 구분
+- 실행 환경, 실패 수, 응답 시간, 재시작 수와 제한 사항을 함께 기록
+- 날짜별 작업 로그에 실패한 방법과 재시작 지점을 남겨 팀원이 같은 문제를 반복하지 않도록 함
 
-Jenkins에서 `kubectl rollout restart` 한 줄을 실행하는 것 자체는 어렵지 않았습니다. 실제로 시간을 많이 쓴 부분은 Jenkins VM이 k3s API에 안전하게 도달하도록 만드는 과정이었습니다.
-
-- NAT 주소로는 VM 간 k3s API 접근이 되지 않아 Host-Only network 추가
-- DHCP 주소가 만료되며 인터페이스가 내려가 정적 IP로 변경
-- 새 IP가 k3s 인증서에 없어 발생한 x509 오류를 TLS SAN 추가로 해결
-- Jenkins 컨테이너 안에 `kubectl`과 kubeconfig가 없어 volume mount로 주입
-- SSH와 sudo 비밀번호 입력 때문에 자동화가 멈추지 않도록 인증 방식 정리
-
-처음에는 CI/CD를 파이프라인 파일의 문제로만 봤습니다. 진행하면서 **자동화는 네트워크, 권한, 인증서, 실행 위치가 모두 준비됐을 때 비로소 동작한다**는 것을 알게 됐습니다. 이제는 pipeline을 작성하기 전에 “어디에서, 어떤 사용자로, 어느 네트워크를 통해, 어떤 권한으로 실행되는가”부터 확인합니다.
-
-### 4. 모니터링 도구를 설치하는 것과 지표를 신뢰하는 것은 달랐다
-
-Prometheus와 Grafana를 설치한 뒤 화면이 열리는 것만 보고 처음에는 거의 끝났다고 생각했습니다. 하지만 실제 지표를 확인하는 과정에서 작은 오해가 계속 나왔습니다.
-
-- SSH `Connection refused`: 네트워크가 아니라 VM에 OpenSSH Server가 없었던 문제
-- `curl ... | head`의 error 23: 지표 수집 실패가 아니라 `head`가 먼저 종료된 정상적인 pipe 동작
-- Prometheus query 창에 IP를 입력해 parse error 발생: 주소 입력란이 아니라 PromQL 실행 화면이었음
-- Grafana `No data`: Prometheus 장애가 아니라 dashboard의 `job`, `instance`, `nodename` 변수 불일치
-
-이 과정을 거치며 화면의 에러 문구만 보고 원인을 단정하지 않게 됐습니다. `node-exporter → Prometheus target → PromQL 결과 → Grafana 변수` 순서로 한 단계씩 확인하면 수집 문제와 시각화 문제를 분리할 수 있었습니다.
-
-### 5. 운영 화면도 결국 사용자를 위한 화면이어야 했다
-
-관리자 화면에 Grafana iframe을 바로 넣으면 빠르게 완성될 것이라 생각했습니다. 실제로는 public dashboard 권한, dashboard 변수, iframe 허용 설정 때문에 발표 직전까지 화면이 비거나 `No data`가 표시됐습니다. raw PromQL과 내부 오류 문구를 그대로 노출한 화면도 운영자 입장에서는 읽기 어려웠습니다.
-
-그래서 Grafana를 억지로 복제하기보다 Prometheus API에서 필요한 지표만 가져와 관리자용 카드와 gauge로 다시 구성했습니다.
-
-- 수치는 `정상 / 주의 / 위험 / 확인 중` 상태와 함께 표시
-- 상세 PromQL과 내부 오류는 기본 화면에서 제거
-- 깊은 분석이 필요할 때만 Grafana·Prometheus로 이동
-- Root Disk 94.5%, Target DOWN처럼 먼저 볼 항목을 위로 배치
-
-여기서 프론트엔드와 인프라가 따로 떨어진 일이 아니라는 점을 배웠습니다. **관측 데이터가 많아도 사용자가 다음 행동을 결정할 수 없다면 좋은 운영 화면이 아니었습니다.**
-
-### 6. 측정하지 않은 성능을 성과처럼 쓰지 않기로 했다
-
-프로젝트 당시 부하 테스트 계획과 스크립트는 만들었지만 k3s 실행 결과까지 남기지는 못했습니다. 포트폴리오를 정리하면서 이 부분을 뒤늦게 발견했고, 현재 재현 가능한 Docker 환경에서 100/10 → 1,000/50 → 5,000/100 순서로 간이 테스트를 진행했습니다.
-
-총 6,100건이 모두 성공한 것은 확인했지만 이를 k3s 성능이나 운영 환경 처리량으로 표현하지 않았습니다. 테스트 환경, 대상 API, 전체 시간, 재시작 수와 제한 사항을 함께 남겼습니다. 숫자 하나를 크게 보여주는 것보다 **어떤 조건에서 얻은 숫자인지 설명하는 태도**가 더 중요하다고 느꼈습니다.
-
-### 7. 문서는 작업이 끝난 뒤 쓰는 보고서가 아니었다
-
-이번 프로젝트에서는 아키텍처 불일치, k3s 배포, CI/CD, 모니터링 문제를 날짜별 작업 로그로 남겼습니다. 당시에는 기록에 시간이 더 든다고 느낀 적도 있었지만, 시간이 지난 뒤 환경을 다시 실행하고 포트폴리오를 정리할 때 가장 도움이 된 것은 기억이 아니라 그 문서들이었습니다.
-
-특히 팀 프로젝트에서는 아래 내용이 남아 있어야 다른 사람이 작업을 이어갈 수 있었습니다.
-
-- 실행한 명령과 확인한 결과
-- 실패한 방법과 실제 원인
-- 환경별 IP·포트·아키텍처 조건
-- 완료된 것과 아직 계획으로 남은 것의 구분
-- 장애가 났을 때 다시 시작할 지점
-
-최종적으로 배운 것은 특정 도구의 사용법만이 아닙니다. 문제가 생겼을 때 계층을 나눠 확인하고, 확인한 사실과 추측을 구분하며, 다음 사람이 같은 실수를 반복하지 않도록 기록하는 방식 자체를 배웠습니다.
+이 프로젝트에서 가장 크게 배운 것은 도구의 사용법보다 **확인한 사실과 추측을 구분하고, 문제를 계층별로 좁혀가며, 그 과정을 다시 재현할 수 있게 남기는 방식**이었습니다.
 
 ---
 
-전체 소스와 작업 기록은 [원본 저장소](https://github.com/jhnet00/DragonUniv)에서 확인할 수 있습니다.
+💻 [소스 코드 (`develop`)](https://github.com/rubyjeenkim/DragonUniv/tree/develop) · 👥 [팀 원본 저장소](https://github.com/jhnet00/DragonUniv)
